@@ -19,7 +19,9 @@ section() { echo -e "\n${BOLD}${CYAN}== $* ==${RESET}"; }
 command -v sudo &>/dev/null || die "sudo required."
 
 section "Stopping and disabling service"
-if systemctl list-unit-files | grep -q "^${SERVICE_NAME}"; then
+# Test the file directly: `systemctl list-unit-files | grep -q` can fail under
+# pipefail when grep exits before systemctl finishes writing (SIGPIPE).
+if [[ -f "/etc/systemd/system/${SERVICE_NAME}" ]]; then
   sudo systemctl disable --now "${SERVICE_NAME}" || true
   sudo rm -f "/etc/systemd/system/${SERVICE_NAME}"
   sudo systemctl daemon-reload
@@ -40,18 +42,25 @@ else
 fi
 
 section "User configurations"
-TTY_USER="${SUDO_USER:-$USER}"
-sudo loginctl disable-linger "$TTY_USER" || true
-info "Disabled linger for $TTY_USER."
+TTY_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+TTY_HOME=$(getent passwd "$TTY_USER" | cut -d: -f6)
+[[ -n "$TTY_HOME" && -d "$TTY_HOME" ]] || TTY_HOME="${HOME}"
+sudo loginctl disable-linger "$TTY_USER" 2>/dev/null || true
 
-CONFIG_DIR="${HOME}/.config/pico-google-photos"
-if [[ -d "$CONFIG_DIR" ]]; then
-  warn "Configuration and Chromium profile data remain in ${CONFIG_DIR}."
-  warn "To completely remove them, run: rm -rf ${CONFIG_DIR}"
+CONFIG_DIR="${TTY_HOME}/.config/pico-google-photos"
+DATA_DIR="${TTY_HOME}/.local/share/pico-google-photos"
+for d in "$CONFIG_DIR" "$DATA_DIR"; do
+  if [[ -d "$d" ]]; then
+    warn "Left in place: ${d}"
+    warn "  To remove it, run: rm -rf ${d}"
+  fi
+done
+if [[ -d "$DATA_DIR" ]]; then
+  warn "(${DATA_DIR} holds the Chromium profile, including the Google login.)"
 fi
 
 section "System packages"
-warn "System packages (cage, chromium, seatd, dbus, rust) were NOT removed."
+warn "System packages (cage, chromium, seatd, dbus) were NOT removed."
 warn "If you wish to remove them, run:"
 warn "  sudo apt-get remove --purge cage chromium chromium-browser seatd libseat1"
 

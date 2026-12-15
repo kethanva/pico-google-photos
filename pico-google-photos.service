@@ -19,15 +19,23 @@ StandardError=journal
 RuntimeDirectory=cage
 RuntimeDirectoryMode=0700
 Environment=XDG_RUNTIME_DIR=/run/cage
-Environment=WLR_BACKENDS=drm
+# drm alone would leave out libinput: no keyboard, mouse or touch (and no way
+# to sign in to Google). NO_DEVICES lets Cage start with none plugged in.
+Environment=WLR_BACKENDS=drm,libinput
 Environment=WLR_NO_HARDWARE_CURSORS=1
 Environment=WLR_LIBINPUT_NO_DEVICES=1
 Environment=RUST_LOG=info
 ExecStartPre=-/bin/sleep 5
-ExecStartPre=-/bin/sh -c 'rm -f "$HOME"/.local/share/pico-google-photos/profile/Singleton* "$HOME"/.config/pico-google-photos/profile/Singleton* 2>/dev/null; true'
+# (A stale Chromium profile lock is cleared by the supervisor at startup,
+# at whatever profile_dir the config names.)
 ExecStart=/usr/local/bin/pico-google-photos
 Restart=always
 RestartSec=5
+# On stop, SIGTERM only the supervisor: it closes Chromium first (clean
+# profile/cookie flush) and then Cage. Whatever is still alive after
+# TimeoutStopSec is SIGKILLed by systemd.
+KillMode=mixed
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target

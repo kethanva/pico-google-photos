@@ -28,10 +28,13 @@ section() { echo -e "\n${BOLD}${CYN}== $* ==${RESET}"; }
 hr()      { echo -e "${DIM}------------------------------------------------------------${RESET}"; }
 
 has() { command -v "$1" >/dev/null 2>&1; }
+# `systemctl is-enabled/is-active` print the state AND exit non-zero for
+# anything but enabled/active, so `$(… || echo x)` would yield two lines.
+state() { local s; s=$(systemctl "$1" "$2" 2>/dev/null); echo "${s:-unknown}"; }
 
 # ----------------------------------------------------------------
 section "Host identity"
-HOST_MODEL="$(tr -d '\0' </proc/device-tree/model 2>/dev/null || echo unknown)"
+HOST_MODEL="$(tr -d '\0' 2>/dev/null </proc/device-tree/model || echo unknown)"
 KERNEL="$(uname -srm)"
 ARCH="$(uname -m)"
 OS="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}")"
@@ -133,8 +136,8 @@ fi
 section "Service unit installed & enabled"
 if [[ -f "$UNIT" ]]; then
   pass "Unit file exists: $UNIT"
-  ENABLED=$(systemctl is-enabled "$SERVICE" 2>/dev/null || echo "no")
-  ACTIVE=$(systemctl is-active "$SERVICE" 2>/dev/null || echo "inactive")
+  ENABLED=$(state is-enabled "$SERVICE")
+  ACTIVE=$(state is-active "$SERVICE")
   info "is-enabled: ${ENABLED}"
   info "is-active : ${ACTIVE}"
   if [[ "$ENABLED" != "enabled" ]]; then
@@ -143,6 +146,10 @@ if [[ -f "$UNIT" ]]; then
   if [[ "$ACTIVE" != "active" ]]; then
     fail "Service not running" "Check journal below for exit reason."
   fi
+  if grep -q '^Environment=WLR_BACKENDS=drm$' "$UNIT"; then
+    fail "Unit loads no input backend (WLR_BACKENDS=drm)" \
+         "Keyboard, mouse and touch do not work in the kiosk. Re-run install.sh, or set WLR_BACKENDS=drm,libinput in $UNIT, then: sudo systemctl daemon-reload && sudo systemctl restart ${SERVICE}"
+  fi
 else
   fail "Unit file missing ($UNIT)" "Re-run install.sh."
 fi
@@ -150,13 +157,15 @@ fi
 # ----------------------------------------------------------------
 section "Binary installed"
 if [[ -x "$BIN" ]]; then
-  info "$(file "$BIN" 2>/dev/null || ls -l "$BIN")"
-  BIN_ARCH=$(file -b "$BIN" 2>/dev/null | grep -oE 'ARM aarch64|ARM, EABI5|x86-64' | head -1)
-  case "$ARCH" in
-    aarch64) [[ "$BIN_ARCH" == *aarch64* ]] || warn "Binary arch != host arch (have $BIN_ARCH, host $ARCH)" "Reinstall: installer picks asset by uname -m." ;;
-    armv7l)  [[ "$BIN_ARCH" == *EABI5*    ]] || warn "Binary arch != host arch (have $BIN_ARCH, host $ARCH)" "Reinstall." ;;
-  esac
-  pass "Binary present and executable"
+  # Running it is the real test: a wrong-architecture build (e.g. 64-bit on
+  # 32-bit Raspberry Pi OS with a 64-bit kernel) fails right here.
+  if BIN_VER=$("$BIN" --version 2>&1); then
+    pass "Binary runs: ${BIN_VER}"
+  else
+    fail "Binary present but does not run: ${BIN_VER:0:160}" \
+         "Usually the wrong build for this OS (OS arch: $(dpkg --print-architecture 2>/dev/null || echo ?), kernel: ${ARCH}). Re-run install.sh."
+    has file && info "$(file "$BIN")"
+  fi
 else
   fail "Binary missing: $BIN" "Run install.sh."
 fi
@@ -165,7 +174,9 @@ fi
 section "Required system packages"
 for pkg_cmd in "cage" "chromium" "chromium-browser" "seatd"; do
   if has "$pkg_cmd"; then
-    VER=$("$pkg_cmd" --version 2>&1 | head -1)
+    # cage and seatd take only -v; chromium only --version.
+    case "$pkg_cmd" in cage|seatd) VFLAG=-v ;; *) VFLAG=--version ;; esac
+    VER=$("$pkg_cmd" "$VFLAG" 2>&1 | head -1)
     pass "${pkg_cmd}: ${VER}"
   else
     case "$pkg_cmd" in
@@ -185,7 +196,7 @@ fi
 # ----------------------------------------------------------------
 section "Dependent services (seatd, dbus)"
 for s in seatd dbus; do
-  ST=$(systemctl is-active "$s" 2>/dev/null || echo inactive)
+  ST=$(state is-active "$s")
   if [[ "$ST" == "active" ]]; then
     pass "${s}.service active"
   else
@@ -196,10 +207,11 @@ done
 
 # ----------------------------------------------------------------
 section "tty7 ownership (kiosk binds /dev/tty7)"
-GETTY_STATE=$(systemctl is-enabled getty@tty7.service 2>/dev/null || echo masked)
+GETTY_STATE=$(state is-enabled getty@tty7.service)
 info "getty@tty7 is-enabled: ${GETTY_STATE}"
 case "$GETTY_STATE" in
   masked|disabled) pass "tty7 free for kiosk" ;;
+  unknown)         info "could not read getty@tty7 state" ;;
   *)               fail "getty@tty7 competes for /dev/tty7" \
                         "sudo systemctl disable --now getty@tty7 ; sudo systemctl mask getty@tty7" ;;
 esac
@@ -254,7 +266,8 @@ fi
 
 # ----------------------------------------------------------------
 section "Config file"
-CFG="/home/${SVC_USER:-pi}/.config/pico-google-photos/config.toml"
+SVC_HOME=$(getent passwd "${SVC_USER:-pi}" 2>/dev/null | cut -d: -f6)
+CFG="${SVC_HOME:-/home/${SVC_USER:-pi}}/.config/pico-google-photos/config.toml"
 if [[ -f "$CFG" ]]; then
   pass "Config exists: $CFG"
   CHROM=$(grep -E '^chromium_binary' "$CFG" | head -1)
@@ -283,19 +296,23 @@ if has journalctl; then
     fail "Process killed (likely OOM)" "Add swap (see Memory section)."
   fi
   if echo "$J" | grep -qiE 'Profile.*lock|SingletonLock'; then
-    fail "Chromium profile locked" "rm -f ~/.local/share/pico-google-photos/profile/Singleton*  then restart service."
+    fail "Chromium profile locked" "sudo systemctl restart ${SERVICE}  (the supervisor clears a stale lock at startup; if another Chromium is using the profile, stop it first)."
   fi
 fi
 
 # ----------------------------------------------------------------
 section "Manual reproduce (run this AFTER stopping the service)"
-cat <<'EOF'
-  sudo systemctl stop pico-google-photos.service
+# systemd removes /run/cage when the service stops, so recreate it by hand.
+RU="${SVC_USER:-pi}"
+cat <<EOF
+  sudo systemctl stop ${SERVICE}
+  sudo install -d -m 0700 -o ${RU} /run/cage
   sudo chvt 2
-  sudo -u pi XDG_RUNTIME_DIR=/run/cage WLR_BACKENDS=drm \
-       WLR_NO_HARDWARE_CURSORS=1 RUST_LOG=debug \
-       /usr/local/bin/pico-google-photos 2>&1 | tee /tmp/pgp-debug.log
+  sudo -H -u ${RU} XDG_RUNTIME_DIR=/run/cage WLR_BACKENDS=drm,libinput \\
+       WLR_LIBINPUT_NO_DEVICES=1 WLR_NO_HARDWARE_CURSORS=1 RUST_LOG=debug \\
+       ${BIN} 2>&1 | tee /tmp/pgp-debug.log
   # Watch /tmp/pgp-debug.log for the first error line — that is the root cause.
+  # Then: sudo systemctl start ${SERVICE}
 EOF
 
 # ----------------------------------------------------------------

@@ -1,7 +1,10 @@
 [browser]
 url               = "https://photos.google.com/"
 user_agent        = "Mozilla/5.0 (Linux; Android 13; Pixel 5) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
-profile_dir       = "/home/pi/.local/share/pico-google-photos/profile"
+# profile_dir defaults to ~/.local/share/pico-google-photos/profile for the
+# service user. Set it only to move the Chromium profile (Google login) elsewhere;
+# use an absolute path or one starting with "~/".
+# profile_dir     = "/srv/pico-google-photos/profile"
 chromium_binary   = "chromium"          # Bookworm; use "chromium-browser" on Bullseye
 reload_every_secs = 0
 extra_flags       = []
@@ -20,6 +23,12 @@ low_ram         = true
 [display]
 compositor = "cage"
 cage_flags = ["-s"]
+# How [schedule] turns the panel off outside the on-window:
+#   "auto"     → both methods below (default; each is a no-op where it doesn't apply)
+#   "console"  → blank the Linux console; turns HDMI off under full KMS (vc4-kms-v3d, Bookworm default)
+#   "vcgencmd" → vcgencmd display_power; fkms (vc4-fkms-v3d) / legacy firmware only
+#   "none"     → leave the panel alone (the browser is still stopped off-hours)
+power_method = "auto"
 
 [schedule]
 enabled  = false

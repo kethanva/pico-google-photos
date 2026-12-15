@@ -1,7 +1,7 @@
 # pico-google-photos
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Rust](https://img.shields.io/badge/Rust-1.75+-orange)
+![Rust](https://img.shields.io/badge/Rust-1.85+-orange)
 ![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%20Zero%202%20W%20%2F%203%20%2F%204%20%2F%205-red)
 
 Rust-supervised Chromium kiosk that loads the **Google Photos mobile UI** on a Raspberry Pi — **no desktop environment, no X11**.
@@ -30,8 +30,8 @@ Download: <https://www.raspberrypi.com/software/operating-systems/> → "Raspber
 |------------------------------|
 | Boots to a TTY in ~12 s, idles around 130 MB RAM — leaves ~370 MB free for Chromium. |
 | 64-bit kernel — Zero 2 W's Cortex-A53 is 64-bit native; 32-bit ABI wastes cycles. |
-| `cage`, `chromium-browser`, `seatd`, `libdrm`, `libgbm`, `libgles2` all in apt — no manual builds. |
-| Ships `vcgencmd` for HDMI on/off scheduling. |
+| `cage`, `chromium`, `seatd`, `libdrm`, `libgbm`, `libgles2` all in apt — no manual builds. |
+| HDMI on/off scheduling works out of the box: console blanking under KMS, `vcgencmd` under fkms. |
 | KMS/DRM is the default video stack — no fakeKMS, no `Xorg`, no overlays to disable. |
 | `gpu_mem` and `dtoverlay=vc4-kms-v3d` honoured by `/boot/firmware/config.txt`. |
 
@@ -63,7 +63,7 @@ Download: <https://www.raspberrypi.com/software/operating-systems/> → "Raspber
    ./install.sh
    sudo reboot
    ```
-3. After reboot the kiosk auto-launches on `tty7`. SSH back in once to sign into Google.
+3. After reboot the kiosk auto-launches. Plug a USB keyboard and mouse into the Pi once to sign in to Google (see [First boot](#first-boot)).
 
 ---
 
@@ -73,15 +73,17 @@ Download: <https://www.raspberrypi.com/software/operating-systems/> → "Raspber
 systemd (tty7)
   └─ pico-google-photos          (Rust supervisor)
        └─ cage -s --             (Wayland kiosk compositor)
-            └─ chromium-browser  (--kiosk --ozone-platform=wayland + mobile UA)
+            └─ chromium          (--kiosk --ozone-platform=wayland + mobile UA)
                  └─ photos.google.com  (mobile PWA)
 ```
 
 The supervisor:
-- spawns `cage … -- chromium-browser …` as a single child,
-- restarts the session on crash (3-second backoff),
+- spawns `cage … -- chromium …` as a single child,
+- restarts the session on crash with exponential backoff (3 s, doubling to 60 s; reset after 2 minutes of healthy uptime),
+- stops sessions gracefully: SIGTERM to Chromium first (so cookies and the Google login are flushed to disk), then Cage, and SIGKILL only as a last resort,
+- clears a stale Chromium profile lock at startup (a power cut or a hostname change leaves one, and Chromium would show a "profile in use" dialog instead of your photos),
 - optionally reloads on a configurable interval,
-- turns the display off/on at scheduled times via `vcgencmd display_power`.
+- turns the display off/on at scheduled times: console blanking under full KMS, `vcgencmd display_power` on fkms/legacy (only on transitions; see [Scheduled display off](#scheduled-display-off)).
 
 ---
 
@@ -99,30 +101,24 @@ The installer:
 
 | Step | Action |
 |------|--------|
-| 1 | Detects architecture (`aarch64` / `armv7l` / `armv6l`) |
-| 2 | Detects RAM — switches to `release-fast` profile on <900 MB |
-| 3 | Installs `cage`, `chromium-browser`, `seatd`, codecs, runtime libs |
-| 4 | Installs Rust toolchain if missing |
-| 5 | Builds the supervisor and installs to `/usr/local/bin/pico-google-photos` |
-| 6 | Rewrites `pico-google-photos.service` for the invoking user + UID |
-| 7 | Adds user to `video`, `render`, `input`, `seat` groups |
-| 8 | Enables `seatd` and lingering for the user |
-| 9 | Seeds `~/.config/pico-google-photos/config.toml` |
-| 10 | Sets `gpu_mem=128` in `/boot/firmware/config.txt` (or `/boot/config.txt`) |
-| 11 | Enables `pico-google-photos.service` to run on boot |
+| 1 | Resolves the latest release tag and picks the build for the OS architecture (64-bit, 32-bit ARMv7, or ARMv6 on a Pi Zero W / Pi 1; decided by `dpkg`, since 32-bit Raspberry Pi OS can run a 64-bit kernel) |
+| 2 | Installs `cage`, `chromium` (or `chromium-browser` on Bullseye), `seatd`, `dbus`, codecs, runtime libs |
+| 3 | Downloads the prebuilt release tarball and verifies its `.sha256` |
+| 4 | Installs the supervisor to `/usr/local/bin/pico-google-photos` |
+| 5 | Installs `pico-google-photos.service` with `User=` set to the invoking user |
+| 6 | Makes sure the `video`, `render`, `input`, `seat`, `_seatd` groups exist (the unit needs them) and adds the user |
+| 7 | Enables `dbus` and `seatd`; frees `tty7` (masks `getty@tty7`); sets `multi-user.target` as default |
+| 8 | Seeds `~/.config/pico-google-photos/config.toml` (left alone if it exists) |
+| 9 | Sets `gpu_mem=128` in `/boot/firmware/config.txt` (or `/boot/config.txt`) if unset |
+| 10 | Enables the service and (re)starts it, so re-running the installer upgrades in place |
 
-Environment overrides:
-
-```bash
-PICO_GP_PROFILE=release-fast ./install.sh   # force the fast-build profile
-PICO_GP_PROFILE=release      ./install.sh   # force the size-optimised profile
-```
+Run it as the normal user that should own the kiosk (not root: Chromium will not run as root without `--no-sandbox`).
 
 ---
 
 ## First boot
 
-Chromium opens straight to `photos.google.com`, which redirects to the Google login screen. Sign in once — the session cookies and profile persist at `~/.local/share/pico-google-photos/profile`. On every subsequent boot the kiosk drops directly into your library.
+Chromium opens straight to `photos.google.com`, which redirects to the Google login screen. Sign in once with a USB keyboard and mouse (or a touchscreen) plugged into the Pi; they can be unplugged afterwards. The session cookies and profile persist at `~/.local/share/pico-google-photos/profile`. On every subsequent boot the kiosk drops directly into your library.
 
 ---
 
@@ -134,10 +130,10 @@ Chromium opens straight to `photos.google.com`, which redirects to the Google lo
 [browser]
 url               = "https://photos.google.com/"
 user_agent        = "Mozilla/5.0 (Linux; Android 13; Pixel 5) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
-profile_dir       = "/home/pi/.local/share/pico-google-photos/profile"
+# profile_dir     = "/srv/pico-google-photos/profile"  # default: ~/.local/share/pico-google-photos/profile; "~/" works
 chromium_binary   = "chromium"          # Bookworm; use "chromium-browser" on Bullseye
 reload_every_secs = 0          # 0 = never; e.g. 3600 reloads hourly
-extra_flags       = []         # appended to Chromium args
+extra_flags       = []         # appended to Chromium args; --enable-features / --disable-features / --js-flags are merged with the defaults
 
 # Tuning toggles (defaults target Pi Zero 2 W / Pi 3)
 app_mode        = true   # launch via --app=URL (chromeless window)
@@ -146,14 +142,17 @@ ephemeral_cache = true   # --disk-cache-dir=/dev/null (no SD-card writes)
 low_ram         = true   # process limits + small JS heap
 
 [display]
-compositor = "cage"
-cage_flags = ["-s"]
+compositor   = "cage"
+cage_flags   = ["-s"]
+power_method = "auto"   # "auto" | "console" | "vcgencmd" | "none" — see "Scheduled display off" below
 
 [schedule]
 enabled  = false
 on_time  = "07:00"
 off_time = "23:00"
 ```
+
+Every key is optional; anything left out takes the default shown. A misspelt key, or one under the wrong `[section]`, is logged as a warning (`unknown setting … ignored`) rather than silently dropped.
 
 ### Tuning toggles
 
@@ -166,30 +165,55 @@ off_time = "23:00"
 
 ### The default flag set
 
-With every toggle on (factory default), the supervisor invokes Chromium with the canonical "headless Pi Zero kiosk" recipe:
+With every toggle on (factory default), the supervisor launches Cage with this Chromium command line (from `--print-args`; the profile path depends on the service user):
 
 ```bash
-chromium \
+cage -s -- chromium \
   --kiosk \
+  --no-first-run \
+  --no-default-browser-check \
+  --noerrdialogs \
+  --disable-infobars \
+  --disable-session-crashed-bubble \
+  --overscroll-history-navigation=0 \
+  --password-store=basic \
+  --autoplay-policy=no-user-gesture-required \
   --ozone-platform=wayland \
-  --enable-features=UseOzonePlatform \
-  --app=https://photos.google.com/ \
+  --user-data-dir="$HOME/.local/share/pico-google-photos/profile" \
   --user-agent="Mozilla/5.0 (Linux; Android 13; Pixel 5) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" \
   --disable-gpu \
   --disable-software-rasterizer \
   --disable-dev-shm-usage \
+  --process-per-site \
+  --renderer-process-limit=2 \
+  --memory-pressure-off \
   --disk-cache-dir=/dev/null \
-  --no-first-run \
-  --noerrdialogs \
-  --disable-session-crashed-bubble \
-  --process-per-site
+  --disk-cache-size=1 \
+  --media-cache-size=1 \
+  --enable-features=UseOzonePlatform \
+  --disable-features=Translate,TranslateUI,InfiniteSessionRestore \
+  --js-flags=--max-old-space-size=128 \
+  --app=https://photos.google.com/
 ```
+
+`extra_flags` are inserted before the three list switches. Any `--enable-features`, `--disable-features` or `--js-flags` among them is merged into that list rather than replacing it, because Chromium only keeps the last copy of a switch.
 
 Inspect the exact argv any time:
 
 ```bash
 pico-google-photos --print-args
 ```
+
+### Scheduled display off
+
+With `[schedule] enabled = true`, the supervisor stops Cage + Chromium at `off_time`, switches the panel off, and starts everything again at `on_time`. An `on_time` later than `off_time` wraps past midnight (`"22:00"` to `"06:00"` is on overnight); equal times mean always on. Times are the Pi's local time. How the panel is switched off depends on the video driver, set by `dtoverlay=` in `config.txt`:
+
+| Driver | What works | `power_method` |
+|---|---|---|
+| Full KMS (`vc4-kms-v3d`, Bookworm default) | Console blanking: the kernel turns the HDMI output off. `vcgencmd display_power` does nothing here. | `console` |
+| Fake KMS (`vc4-fkms-v3d`) / legacy firmware | `vcgencmd display_power` | `vcgencmd` |
+
+The default, `auto`, does both, so it works with either driver. Console blanking needs no root and no extra packages, but it does need the kiosk's VT as the supervisor's controlling terminal. The shipped unit sets this up (`StandardInput=tty`, `TTYPath=/dev/tty7`). If you run the supervisor some other way, it logs one warning and stops trying console blanking; with `auto`, `vcgencmd` still runs.
 
 ### Pi 4 / Pi 5 tuning
 
@@ -230,6 +254,12 @@ pico-google-photos --print-args
 
 # Override config path
 pico-google-photos --config /path/to/config.toml
+
+# Diagnose a kiosk that won't come up (read-only checks), from the cloned repo
+./debug-browser.sh
+
+# Remove the service and binary (config and Google login are kept)
+./uninstall.sh
 ```
 
 ---
@@ -241,18 +271,22 @@ pico-google-photos --config /path/to/config.toml
 git clone https://github.com/kethanva/pico-google-photos.git
 cd pico-google-photos
 
-# Build (host target — macOS/Linux dev box)
+# Build (any host: Linux, macOS, Windows)
 cargo build
 
 # Lint
-cargo clippy --all-targets -- -W clippy::all
+cargo clippy --all-targets -- -D warnings
 
-# Cross-compile for Raspberry Pi (aarch64)
-rustup target add aarch64-unknown-linux-gnu
-cargo build --release --target aarch64-unknown-linux-gnu
+# Unit tests (arg builder, schedule window, config, backoff, process tree)
+cargo test
+
+# Cross-compile for Raspberry Pi (aarch64), as the release workflow does;
+# needs Docker or Podman. Plain `cargo build --target …` also needs a cross linker.
+cargo install cross --locked
+cross build --release --target aarch64-unknown-linux-gnu
 ```
 
-The supervisor compiles and runs `--print-args` on any platform; spawning Cage + Chromium only works on Linux with the right packages installed.
+The supervisor compiles, tests and runs `--print-args` on any platform (Linux, macOS, Windows); spawning Cage + Chromium only works on Linux with the right packages installed. CI (`.github/workflows/ci.yml`) runs clippy, the tests, a type-check for the Pi targets and shellcheck on every push and pull request.
 
 ### Layout
 
@@ -264,13 +298,17 @@ pico-google-photos/
 ├── README.md
 ├── config.example.toml
 ├── install.sh              # Raspberry Pi installer
+├── uninstall.sh
+├── debug-browser.sh        # on-device diagnostics (read-only)
+├── release.sh              # bump version, tag, push → release workflow
 ├── pico-google-photos.service
+├── .github/workflows/      # ci.yml (clippy, tests, shellcheck), release.yml (cross builds)
 └── src/
-    ├── main.rs             # CLI, signal loop, schedule gating
+    ├── main.rs             # CLI, supervise loop, signals, restart backoff
     ├── config.rs           # TOML schema + defaults
     ├── chromium.rs         # kiosk arg builder (toggle-driven)
-    ├── compositor.rs       # spawn Cage + Chromium as a single child
-    ├── display_power.rs    # vcgencmd display_power on/off
+    ├── compositor.rs       # spawn Cage + Chromium; graceful shutdown via /proc tree
+    ├── display_power.rs    # panel off/on: console blank (KMS) + vcgencmd (fkms)
     └── schedule.rs         # on/off-time window with cross-midnight wrap
 ```
 
@@ -298,9 +336,16 @@ chromium_binary = "chromium"   # Bookworm
 
 ```bash
 sudo systemctl enable --now seatd
-sudo usermod -aG seat,video,render,input "$USER"
+sudo usermod -aG video,render,input "$USER"   # Debian's seatd socket belongs to group video
 # log out, log back in, or reboot
 ```
+
+### Screen stays on (or shows a text console) outside the on-window
+
+- Check the log around `off_time`: `journalctl -u pico-google-photos.service | grep -iE 'console|vcgencmd|on-window'`.
+- `console blanking unavailable (…)`: the supervisor is not running with the kiosk VT as stdin. Use the shipped unit, or set `power_method = "vcgencmd"` on fkms.
+- On fkms or legacy firmware, check `vcgencmd display_power` prints `display_power=0` while off.
+- Some TVs keep the backlight on with "no signal" until their own standby timer fires. That is the TV, not the Pi.
 
 ### Black screen, but the service is running
 
@@ -322,6 +367,9 @@ sudo reboot
 | 2026-05-21 | Switched default UA from Pixel 7 to Pixel 5 (matches the canonical low-end kiosk recipe). |
 | 2026-05-21 | Added `app_mode` (`--app=URL`), `disable_gpu` (software render), `ephemeral_cache` (`--disk-cache-dir=/dev/null`). |
 | 2026-05-21 | Added MIT `LICENSE`. Committed `Cargo.lock` for reproducible binary builds. |
+| 2026-12-15 | Graceful session shutdown (Chromium before Cage, no orphaned processes; `KillMode=mixed`), exponential restart backoff, signal-interruptible waits, display power toggled only on transitions, single-threaded runtime and trimmed dependencies, merged `--enable-features`/`--disable-features`/`--js-flags` from `extra_flags`. Scheduled display-off now works under full KMS (console blanking; new `[display] power_method`). Example config no longer pins `profile_dir` to `/home/pi`. Installer: survives network hiccups, pins downloads to one tag, restarts the service on upgrade, creates the `_seatd` group the unit needs. Uninstaller: reliable service detection. CI: test job, prebuilt `cross`, working build cache. |
+| 2026-12-15 | Unknown config keys are logged instead of silently ignored; `profile_dir` accepts `~/`. The stale Chromium profile lock is cleared by the supervisor at the configured `profile_dir` (previously a unit `ExecStartPre` that only knew the default paths). New profile directories are created `0700`. Manual release runs build the requested tag; CI type-checks the armv6 target. Minimum Rust is 1.85 (declared in `Cargo.toml`). |
+| 2026-12-15 | **Keyboard, mouse and touch now work in the kiosk**: the unit set `WLR_BACKENDS=drm`, which leaves out wlroots' libinput backend, so the Google sign-in was impossible; it is now `drm,libinput`. Installer picks the build by the OS architecture, fixing 32-bit Raspberry Pi OS on a 64-bit kernel. SIGHUP stops the session cleanly. `debug-browser.sh`: no false FAIL for a masked `getty@tty7`, binary check runs the binary, correct `cage`/`seatd` version probes, flags a unit without libinput. |
 
 ---
 

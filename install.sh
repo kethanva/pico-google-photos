@@ -11,7 +11,7 @@ BIN_NAME="pico-google-photos"
 INSTALL_BIN="/usr/local/bin/${BIN_NAME}"
 SERVICE_NAME="pico-google-photos.service"
 # Resolve actual end-user (not root) so config lands in their home, not /root.
-TTY_USER="${SUDO_USER:-$USER}"
+TTY_USER="${SUDO_USER:-${USER:-$(id -un)}}"
 TTY_HOME=$(getent passwd "$TTY_USER" | cut -d: -f6)
 [[ -n "$TTY_HOME" && -d "$TTY_HOME" ]] || TTY_HOME="${HOME}"
 CONFIG_DIR="${TTY_HOME}/.config/pico-google-photos"
@@ -31,18 +31,46 @@ command -v apt-get &>/dev/null || die "apt-get required (Raspberry Pi OS / Debia
 command -v curl    &>/dev/null || die "curl required."
 command -v tar     &>/dev/null || die "tar required."
 
+if [[ "$TTY_USER" == "root" ]]; then
+  warn "Installing for user 'root'. Chromium refuses to run as root without"
+  warn "--no-sandbox; create a normal user and run this installer as that user."
+fi
+
+# Run a command as the service user (matters when invoked via `sudo ./install.sh`,
+# so files in the user's home are not left owned by root).
+as_user() {
+  if [[ $EUID -eq 0 && "$TTY_USER" != "root" ]]; then sudo -u "$TTY_USER" "$@"; else "$@"; fi
+}
+
 section "Resolving release version"
-VERSION=$(curl -sI "https://github.com/${REPO}/releases/latest" | awk -F'/' '/[Ll]ocation:/{print $NF}' | tr -d '\r\n')
-VERSION="${VERSION:-latest}"
+# `|| true`: under `set -euo pipefail` a network hiccup here would otherwise
+# abort the whole install silently.
+VERSION=$(curl -fsSI --retry 3 "https://github.com/${REPO}/releases/latest" 2>/dev/null \
+  | awk -F'/' 'tolower($0) ~ /^location:/ {print $NF}' | tr -d '\r\n' || true)
+if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+  # Pin both downloads to the same tag so the tarball and its checksum can
+  # never come from two different releases.
+  ASSET_URL_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+else
+  VERSION="latest"
+fi
 info "Installing pico-google-photos version: ${VERSION}"
 
+# Pick the build by the OS (dpkg) architecture, not the kernel's: 32-bit
+# Raspberry Pi OS on a Pi 4 boots a 64-bit kernel, so `uname -m` says aarch64
+# there although only 32-bit (armhf) programs can run.
 ARCH=$(uname -m)
-case "$ARCH" in
-  aarch64) ASSET="pico-google-photos-aarch64-linux-gnu.tar.gz" ;;
-  armv7l)  ASSET="pico-google-photos-armv7-linux-gnueabihf.tar.gz" ;;
-  armv6l)  ASSET="pico-google-photos-armv6-linux-gnueabihf.tar.gz" ;;
-  *)       die "Unsupported arch: $ARCH" ;;
+DPKG_ARCH=$(dpkg --print-architecture 2>/dev/null || true)
+case "${DPKG_ARCH}:${ARCH}" in
+  arm64:*)      ASSET="pico-google-photos-aarch64-linux-gnu.tar.gz" ;;
+  armhf:armv6l) ASSET="pico-google-photos-armv6-linux-gnueabihf.tar.gz" ;;
+  armhf:*)      ASSET="pico-google-photos-armv7-linux-gnueabihf.tar.gz" ;;
+  :aarch64)     ASSET="pico-google-photos-aarch64-linux-gnu.tar.gz" ;;
+  :armv7l)      ASSET="pico-google-photos-armv7-linux-gnueabihf.tar.gz" ;;
+  :armv6l)      ASSET="pico-google-photos-armv6-linux-gnueabihf.tar.gz" ;;
+  *)            die "Unsupported architecture: ${DPKG_ARCH:-unknown} OS on ${ARCH} kernel" ;;
 esac
+info "Architecture: ${DPKG_ARCH:-unknown} OS, ${ARCH} kernel → ${ASSET}"
 
 ASSET_URL="${ASSET_URL_BASE}/${ASSET}"
 
@@ -91,7 +119,7 @@ curl -fL --retry 3 --retry-delay 2 -o "$TAR_PATH" "$ASSET_URL" \
 
 # Verify checksum if .sha256 is available alongside.
 SHA_URL="${ASSET_URL}.sha256"
-if curl -fLs -o "${TAR_PATH}.sha256" "$SHA_URL"; then
+if curl -fLs --retry 3 --retry-delay 2 -o "${TAR_PATH}.sha256" "$SHA_URL"; then
   EXPECTED=$(awk '{print $1}' "${TAR_PATH}.sha256")
   ACTUAL=$(sha256sum "$TAR_PATH" | awk '{print $1}')
   [[ "$EXPECTED" == "$ACTUAL" ]] || die "Checksum mismatch (expected $EXPECTED, got $ACTUAL)"
@@ -120,7 +148,9 @@ sed -e "s/^User=pi$/User=${TTY_USER}/" \
 sudo install -Dm644 "$TMP_UNIT" "/etc/systemd/system/${SERVICE_NAME}"
 rm -f "$TMP_UNIT"
 
-for g in video render input seat; do
+# Every group named in the unit's SupplementaryGroups= must exist, or systemd
+# refuses to start it (status=216/GROUP). _seatd is seatd's socket group.
+for g in video render input seat _seatd; do
   sudo getent group "$g" >/dev/null 2>&1 || sudo groupadd -r "$g"
   sudo usermod -aG "$g" "$TTY_USER" || true
 done
@@ -146,28 +176,38 @@ sudo systemctl set-default multi-user.target >/dev/null 2>&1 || true
 
 section "Seeding config"
 if [[ ! -f "$CONFIG_FILE" ]]; then
-  mkdir -p "$CONFIG_DIR"
+  as_user mkdir -p "$CONFIG_DIR"
   CONFIG_TEMPLATE="${EXTRACT_DIR}/config.example.toml"
   [[ -f "$CONFIG_TEMPLATE" ]] || die "Archive missing config.example.toml"
   sed -e "s|^chromium_binary.*|chromium_binary   = \"${CHROMIUM_BIN}\"|" \
-      "$CONFIG_TEMPLATE" > "$CONFIG_FILE"
+      "$CONFIG_TEMPLATE" | as_user tee "$CONFIG_FILE" >/dev/null
   info "Wrote ${CONFIG_FILE} (chromium_binary=${CHROMIUM_BIN})"
 else
   warn "Config exists; leaving as-is: ${CONFIG_FILE}"
   warn "If Chromium fails to launch, set chromium_binary=\"${CHROMIUM_BIN}\" in ${CONFIG_FILE}"
+  # Configs seeded by older installers pinned the profile under
+  # /home/pi, which cannot be created for any other user.
+  if [[ "$TTY_HOME" != "/home/pi" ]] && grep -q '^profile_dir *= *"/home/pi/' "$CONFIG_FILE"; then
+    warn "profile_dir in ${CONFIG_FILE} points into /home/pi, which ${TTY_USER} cannot use."
+    warn "Comment that line out to use ${TTY_HOME}/.local/share/pico-google-photos/profile."
+  fi
 fi
 
 section "Configuring GPU memory split"
 BOOT_CFG="/boot/firmware/config.txt"
 [[ -f "$BOOT_CFG" ]] || BOOT_CFG="/boot/config.txt"
 if [[ -f "$BOOT_CFG" ]] && ! grep -q '^gpu_mem=' "$BOOT_CFG"; then
-  echo "gpu_mem=128" | sudo tee -a "$BOOT_CFG" >/dev/null
+  # [all] first: config.txt may end inside a model filter such as [pi4].
+  printf '\n[all]\ngpu_mem=128\n' | sudo tee -a "$BOOT_CFG" >/dev/null
   warn "Set gpu_mem=128 in ${BOOT_CFG} (reboot required)."
 fi
 
 section "Enabling service"
 sudo systemctl daemon-reload
-sudo systemctl enable --now "$SERVICE_NAME"
+sudo systemctl enable "$SERVICE_NAME"
+# restart, not `enable --now`: on an upgrade the service is already running
+# the old binary, and `--now` would leave it that way until the next reboot.
+sudo systemctl restart "$SERVICE_NAME"
 sudo systemctl --no-pager status "$SERVICE_NAME" || true
 
 info "Done. pico-google-photos version ${VERSION} installed successfully."

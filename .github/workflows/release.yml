@@ -14,8 +14,24 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      # A manual run must build the tag it publishes, not the default branch.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
   build:
     name: build ${{ matrix.target }}
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -29,14 +45,19 @@ jobs:
             asset: pico-google-photos-armv6-linux-gnueabihf.tar.gz
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
+      # Prebuilt binary: compiling cross from source cost minutes per target.
       - name: Install cross
-        run: cargo install cross --locked --version 0.2.5
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross@0.2.5
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -46,6 +67,9 @@ jobs:
             ~/.cargo/git
             target
           key: cross-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          # Every release bumps the version inside Cargo.lock, so the exact key
+          # never matches; fall back to the newest cache for this target.
+          restore-keys: cross-${{ matrix.target }}-
 
       - name: Build (release)
         run: cross build --profile release --target ${{ matrix.target }} --locked
@@ -57,7 +81,7 @@ jobs:
           test -f "$BIN" || { echo "missing $BIN"; exit 1; }
           cp "$BIN"                          dist/pico-google-photos
           cp pico-google-photos.service      dist/
-          cp install.sh                      dist/
+          cp install.sh uninstall.sh debug-browser.sh dist/
           cp config.example.toml             dist/
           cp README.md LICENSE               dist/ 2>/dev/null || true
           tar -C dist -czf "${{ matrix.asset }}" .
@@ -86,9 +110,12 @@ jobs:
 
       - name: Resolve tag
         id: tag
+        # Via env, not ${{ }} in the script: an input is text, not shell.
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_TAG" ]; then
+            echo "name=$INPUT_TAG" >> "$GITHUB_OUTPUT"
           else
             echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi

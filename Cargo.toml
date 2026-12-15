@@ -2,7 +2,9 @@
 name        = "pico-google-photos"
 version     = "0.1.8"
 edition     = "2021"
-description = "Headless Chromium kiosk loading Google Photos mobile UI on Raspberry Pi (no desktop, no X11)"
+# Oldest toolchain the locked dependencies build with (clap 4.6).
+rust-version = "1.85"
+description = "Chromium kiosk showing the Google Photos mobile UI on a Raspberry Pi (no desktop, no X11)"
 license     = "MIT"
 repository  = "https://github.com/kethanva/pico-google-photos"
 
@@ -12,15 +14,18 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow      = "1.0"
-chrono      = { version = "0.4", features = ["serde"] }
+chrono      = { version = "0.4", default-features = false, features = ["clock"] }
 clap        = { version = "4", features = ["derive", "env"] }
 dirs        = "5"
-env_logger  = "0.11"
+env_logger  = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log         = "0.4"
-nix         = { version = "0.29", features = ["signal", "process"] }
 serde       = { version = "1.0", features = ["derive"] }
-tokio       = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "signal", "fs", "sync"] }
-toml        = "0.8"
+serde_ignored = "0.1"
+tokio       = { version = "1", features = ["rt", "macros", "time", "process", "signal"] }
+toml        = { version = "0.8", default-features = false, features = ["parse"] }
+
+[target.'cfg(unix)'.dependencies]
+nix         = { version = "0.29", features = ["signal"] }
 
 [profile.release]
 opt-level     = "z"
@@ -29,6 +34,7 @@ codegen-units = 1
 strip         = true
 panic         = "abort"
 
+# Quicker local optimised builds: `cargo build --profile release-fast`.
 [profile.release-fast]
 inherits      = "release"
 opt-level     = 2
