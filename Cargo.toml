@@ -1,6 +1,6 @@
 [package]
 name        = "pico-google-photos"
-version     = "0.1.8"
+version     = "0.1.9"
 edition     = "2021"
 # Oldest toolchain the locked dependencies build with (clap 4.6).
 rust-version = "1.85"
