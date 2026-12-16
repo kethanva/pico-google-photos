@@ -1,2 +1,15 @@
 /target
 .DS_Store
+
+# Never commit local settings or secrets. The template config.example.toml
+# stays tracked; a real config.toml (it can hold a custom URL or paths) does not.
+/config.toml
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.claude/settings.local.json
